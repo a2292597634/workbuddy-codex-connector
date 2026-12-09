@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "workbuddy-codex": {
+      "type": "stdio",
+      "command": "runtime/python.exe",
+      "args": ["-B", "bridge/bridge.py"],
+      "timeout": 105000
+    }
+  }
+}

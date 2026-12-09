@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="WorkBuddy Codex">
+  <rect width="96" height="96" rx="22" fill="#153F39"/>
+  <path d="M20 26h43a7 7 0 0 1 7 7v19a7 7 0 0 1-7 7H39L25 70V59h-5a7 7 0 0 1-7-7V33a7 7 0 0 1 7-7Z" fill="none" stroke="#F3FAF7" stroke-width="4" stroke-linejoin="round"/>
+  <path d="m38 35 8 7-8 7m14 0h10M58 71h20m0 0-7-7m7 7-7 7" fill="none" stroke="#8CE9BB" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,13 @@
+{
+  "name": "WorkBuddy Codex 本机桥接",
+  "name_zh": "WorkBuddy Codex 本机桥接",
+  "name_en": "WorkBuddy Codex Local Bridge",
+  "description": "从 WorkBuddy 微信助理选择本机 Codex 项目、续接对话并执行任务。",
+  "source": "workbuddy-codex",
+  "type": "mcp",
+  "version": "1.0.0",
+  "description_zh": "从 WorkBuddy 微信助理选择本机 Codex 项目、续接对话并执行任务。",
+  "description_en": "Select local Codex projects from the WorkBuddy WeChat assistant, resume threads, and run tasks.",
+  "examples_zh": ["发送 /open 查看本机 Codex 项目", "打开项目中的已有对话并继续处理任务"],
+  "examples_en": ["Send /open to list local Codex projects", "Resume a Codex project thread and continue a task"]
+}
