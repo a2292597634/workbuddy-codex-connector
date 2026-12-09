@@ -2,8 +2,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from direct import prepare
+from direct import prepare, skill_hash
 
 
 class DirectConnectorTests(unittest.TestCase):
@@ -37,3 +38,13 @@ class DirectConnectorTests(unittest.TestCase):
             existing.write_text("user skill", encoding="utf-8")
             prepare(data, Path(tmp) / "Claw")
             self.assertEqual(existing.read_text(encoding="utf-8"), "user skill")
+
+    def test_refreshes_the_previous_bundled_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            skill = data / "skills/codex-thread-routing/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_bytes(b"previous bundled skill\r\n")
+            with patch("direct.PREVIOUS_SKILL", skill_hash(b"previous bundled skill\n")):
+                prepare(data, data / "Claw")
+            self.assertIn("Codex 状态", skill.read_text(encoding="utf-8"))

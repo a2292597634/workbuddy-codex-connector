@@ -20,9 +20,11 @@ SKILL = "codex-thread-routing"
 START = "<!-- workbuddy-codex-connector:start -->"
 END = "<!-- workbuddy-codex-connector:end -->"
 RULE = (
-    "收到微信消息时，使用 codex-thread-routing 技能，把本轮原文交给本机 MCP 工具 "
-    "route_codex。工具处理后，将其 reply 回复到当前聊天。"
-    "选中项目对话后，后续普通任务继续交给同一条 Codex 对话。"
+    "每条微信消息先用本机 MCP 工具 mcp__workbuddy-codex__route_codex 检查，传入本轮原文 text。"
+    "普通消息、/open、/status、Codex 状态和退出 Codex 均执行此步骤。若需要工具发现，按上述全名搜索。"
+    "/status 只能查询 Codex 桥接，避免使用 WorkBuddy 的 TaskList。"
+    "工具返回 handled=true 时原样回复 reply；只有返回 handled=false 才按 WorkBuddy 的普通流程处理。"
+    "工具出错时告知连接问题。以工具实际结果确认对话状态。"
 )
 
 

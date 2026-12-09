@@ -1,11 +1,12 @@
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import sqlite3
@@ -27,10 +28,9 @@ CHILD_ENVIRONMENT = {
 TOOL = {
     "name": "run_codex",
     "description": (
-        "当用户说「交给 Codex」「让 Codex 处理」或明确要求 Codex 执行时，"
-        "调用此工具在本机运行 Codex。只传用户为本次任务提供的文字。"
-        "将工具返回的实际结果回给同一条会话；如工具报错，直接说明。"
-        "当前工具支持纯文本分析和代码建议。"
+        "旧版 Codex 入口。微信任务与状态查询请优先调用 route_codex。"
+        "当本机已有选中的 Codex 对话时，此入口也会续接该对话。"
+        "没有选中对话时，可以使用它进行独立的只读分析。"
     ),
     "inputSchema": {
         "type": "object",
@@ -38,7 +38,7 @@ TOOL = {
         "required": ["prompt"],
         "additionalProperties": False,
     },
-    "annotations": {"readOnlyHint": True},
+    "annotations": {"readOnlyHint": False},
 }
 
 
@@ -113,7 +113,7 @@ def text_result(value, is_error=False):
 ROUTE_TOOL = {
     "name": "route_codex",
     "description": (
-        "WorkBuddy 私人微信助理的 Codex 会话路由。收到 /open、/new、/status、"
+        "WorkBuddy 私人微信助理每轮消息的首选入口。收到 /open、/new、/status、Codex 状态、"
         "退出 Codex 或助理的普通文字时，把用户原文交给本工具且只调用一次。"
         "项目跟随本机 Codex 项目清单，选中可用项目的对话后可在项目目录内直接执行。"
         "handled=true 时把 reply 原样回给用户；handled=false 时继续 WorkBuddy 自己的处理。"
@@ -147,7 +147,8 @@ def catalog_workspaces(options, known, entries):
     projects = {"lab": (options.workspace, "Codex联调")}
     catalog, writable = [], set()
     bridge = Path(__file__).resolve().parent
-    protected = (options.codex_home.resolve(), bridge, *(path.resolve() for path in options.protected_paths))
+    protected = (options.codex_home.resolve(), bridge, (bridge.parent / "Data").resolve(),
+                 *(path.resolve() for path in options.protected_paths))
     for catalog_id, label, paths in entries:
         roots = tuple(dict.fromkeys(path.resolve() for path in paths))
         for root in roots:
@@ -168,6 +169,16 @@ def catalog_workspaces(options, known, entries):
 def route_message(options, text):
     with open_router(options) as router:
         return router.handle(text)
+
+
+def has_saved_route(options):
+    folder = options.state_directory or Path(__file__).resolve().parent
+    database = folder / "wechat-sessions.sqlite3"
+    if not database.is_file():
+        return False
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as db:
+        row = db.execute("SELECT data FROM selected WHERE singleton=1").fetchone()
+        return bool(row and json.loads(row[0]).get("project"))
 
 
 def dispatch_route(envelope, arguments, options):
@@ -214,8 +225,8 @@ def respond(request, options):
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "workbuddy-codex", "version": "2.0.0"},
             "instructions": (
-                "在 WorkBuddy 私人微信助理中，将 /open、/status、退出 Codex 和普通微信消息交给 "
-                "route_codex。handled=true 时原样回复 reply。"
+                "在 WorkBuddy 私人微信助理中，每条消息首先调用 route_codex 并传用户原文。"
+                "/status 和 Codex 状态必须经此工具查询。handled=true 时原样回复 reply。"
             ),
         }
     elif method == "ping":
@@ -231,6 +242,13 @@ def respond(request, options):
             return {**envelope, "result": text_result("请求只支持一个 prompt 文本参数。", True)}
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT:
             return {**envelope, "result": text_result("请求文本为空或超出 12000 字符。", True)}
+        if re.fullmatch(r"(?:/status|/codex\s+status|codex\s*状态)", prompt.strip(), flags=re.IGNORECASE):
+            return dispatch_route(envelope, {"text": prompt}, options)
+        try:
+            if has_saved_route(options):
+                return dispatch_route(envelope, {"text": prompt}, options)
+        except (OSError, ValueError, sqlite3.Error):
+            return {**envelope, "result": text_result("当前无法读取 Codex 对话选择，请稍后查询 Codex 状态。", True)}
         record_event(options, "started")
         try:
             result = text_result(run_codex(options, prompt))

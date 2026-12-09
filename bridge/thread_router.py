@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -294,6 +295,8 @@ class Router:
     def handle(self, text):
         text = text.strip()
         text = re.sub(r"^交给\s*Codex[\s，,。:：]*", "", text, count=1, flags=re.IGNORECASE)
+        if re.fullmatch(r"(?:/codex\s+status|codex\s*状态)", text, flags=re.IGNORECASE):
+            text = "/status"
         with self.state_store() as (db, state):
             return self.route(db, state, text)
 
@@ -315,24 +318,24 @@ class Router:
                                "选中可直接读写的项目对话后，发任务即可执行。/status 查看当前对话和权限。\n"
                                "退出 Codex 即可返回 WorkBuddy。")
         if cmd == "/status" and not arg:
-            if not state:
-                return self.result("尚未选中 Codex 对话。发送 /open 选择项目。")
-            if state.get("browse_label"):
-                return self.result(f"项目：{state['browse_label']}\n尚未选中对话。可用项目通过 /open 查看。")
+            host = f"执行电脑：{socket.gethostname()}"
+            if not state.get("project"):
+                heading = f"正在查看：{state['browse_label']}\n" if state.get("browse_label") else ""
+                return self.result(f"{heading}尚未选中 Codex 对话。发送 /open 选择项目。\n{host}")
             path = self.projects.get(state.get("project"), (None, None))[0]
             if path is None:
-                return self.result("原项目目录不再可用。请重新发 /open 选择。")
+                return self.result(f"原项目目录不再可用，已保留对话选择。\n{host}")
             number = f"T{self.alias(db, state['id'])}" if state.get("id") else "T0"
-            status = "已选中" if state.get("id") else "已选中，第一条消息时建立对话"
-            if self.uses_native_workspace(path):
-                return self.result(f"{self.tag(state)}\n编号：{number}\n权限：读写（目录内直接执行）\n状态：{status}")
-            return self.result(f"{self.tag(state)}\n编号：{number}\n权限：只读\n状态：{status}")
+            status = "已选中" if state.get("id") else "已选中新对话，第一条任务会创建并绑定"
+            mode = "读写（目录内直接执行）" if self.uses_native_workspace(path) else "只读"
+            browsing = f"\n正在查看：{state['browse_label']}" if state.get("browse_label") else ""
+            return self.result(f"{self.tag(state)}\n编号：{number}\n权限：{mode}\n状态：{status}\n{host}{browsing}")
         if cmd == "/open":
             if not arg:
                 return self.list_projects(db)
             create = re.fullmatch(r"[Tt]0(?:[ \t]+([^\r\n]*))?", arg)
             if create:
-                key = state.get("browse_key") or state.get("project")
+                key = state.get("browse_key") if "browse_label" in state else state.get("project")
                 if not key and state.get("browse_label"):
                     return self.result("当前项目目录不再可用。请先选一个可用项目。")
                 if key not in self.projects:
@@ -352,13 +355,12 @@ class Router:
             return self.prepare_thread(state, key, title)
         if text.startswith("/") or not state:
             return self.result(handled=False)
-        if state.get("browse_label"):
+        if not state.get("project") and state.get("browse_label"):
             if state.get("browse_key"):
                 return self.result("先选择对话。发送 /open T0 新建，或 /open 加已有对话编号续接。")
             return self.result(handled=False)
         if state.get("project") not in self.projects:
-            state.clear()
-            return self.result("原项目目录不再可用。请重新发 /open 选择。")
+            return self.result("原项目目录不再可用，已保留对话选择。目录恢复后可继续，也可发 /open 切换项目。")
         return self.send_selected(db, state, text)
 
     def prepare_thread(self, state, key, title):
@@ -399,11 +401,13 @@ class Router:
             _, label, roots = target
             keys = {self.project_for(str(path)) for path in roots} - {None}
             key = next(iter(keys)) if len(keys) == 1 else None
-        state.clear()
         state.update(browse_label=label, browse_key=key)
+        prior = "\n当前对话仍然保留。选择 T0 或已有 T 编号后才切换。" if state.get("project") else ""
         if not key:
-            return self.result(f"项目：{label}\n目录不再可用或属于程序保护目录。")
-        return self.list_topics(db, key, label)
+            return self.result(f"项目：{label}\n目录不再可用或属于程序保护目录。{prior}")
+        menu = self.list_topics(db, key, label)
+        menu["reply"] += prior
+        return menu
 
     def list_topics(self, db, key, label):
         rows = []
@@ -424,7 +428,7 @@ class Router:
         ]))
 
     def choose(self, db, state, arg):
-        expected = state.get("browse_key") or state.get("project")
+        expected = state.get("browse_key") if "browse_label" in state else state.get("project")
         if not expected:
             return self.result("请先用 /open 选择项目，再选该项目的 T 编号。")
         alias = db.execute("SELECT thread_id FROM aliases WHERE number=?", (int(arg),)).fetchone()
