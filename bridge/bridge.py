@@ -48,6 +48,7 @@ class Options:
     codex_home: Path
     workspace: Path
     protected_paths: tuple[Path, ...] = ()
+    state_directory: Path | None = None
 
 
 class CodexRunError(RuntimeError):
@@ -94,11 +95,12 @@ def run_codex(options, prompt):
     return reply
 
 
-def record_event(event):
+def record_event(options, event):
     # Keep status only. Do not record prompts, results, or credentials.
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
-        with Path(__file__).with_name("bridge-status.log").open("a", encoding="utf-8") as log:
+        folder = options.state_directory or Path(__file__).resolve().parent
+        with (folder / "bridge-status.log").open("a", encoding="utf-8") as log:
             log.write(f"{timestamp} {event}\n")
     except OSError:
         pass
@@ -128,7 +130,7 @@ ROUTE_TOOL = {
 
 @contextmanager
 def open_router(options, base=None):
-    base = base if base is not None else Path(__file__).resolve().parent
+    base = base if base is not None else options.state_directory or Path(__file__).resolve().parent
     config = base / "wechat-projects.json"
     known = json.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
     env = {key: value for key, value in os.environ.items() if key.upper() in CHILD_ENVIRONMENT}
@@ -187,7 +189,7 @@ def dispatch_route(envelope, arguments, options):
         routed["reply"] = routed["reply"][:MAX_REPLY] + "\n\n（结果过长，请分段追问。）"
     log_route = routed["handled"] and bool(routed["reply"])
     if log_route:
-        record_event("route-handled")
+        record_event(options, "route-handled")
     result = text_result(json.dumps(routed, ensure_ascii=False))
     result["structuredContent"] = routed
     return {**envelope, "result": result}
@@ -211,6 +213,10 @@ def respond(request, options):
             "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[-1],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "workbuddy-codex", "version": "2.0.0"},
+            "instructions": (
+                "在 WorkBuddy 私人微信助理中，将 /open、/status、退出 Codex 和普通微信消息交给 "
+                "route_codex。handled=true 时原样回复 reply。"
+            ),
         }
     elif method == "ping":
         result = {}
@@ -225,35 +231,21 @@ def respond(request, options):
             return {**envelope, "result": text_result("请求只支持一个 prompt 文本参数。", True)}
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > MAX_PROMPT:
             return {**envelope, "result": text_result("请求文本为空或超出 12000 字符。", True)}
-        record_event("started")
+        record_event(options, "started")
         try:
             result = text_result(run_codex(options, prompt))
-            record_event("success")
+            record_event(options, "success")
         except CodexRunError as error:
             result = text_result(str(error), True)
-            record_event(error.event)
+            record_event(options, error.event)
     else:
         return {**envelope, "error": {"code": -32601, "message": "Method not found"}}
     return {**envelope, "result": result}
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--codex", required=True)
-    parser.add_argument("--codex-home", required=True, type=Path)
-    parser.add_argument("--workspace", required=True, type=Path)
-    parser.add_argument("--protect", action="append", default=[], type=Path)
-    arguments = parser.parse_args()
+def serve(options):
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    launcher = Path(arguments.codex)
-    if not launcher.is_file():
-        try:
-            launcher = find_codex()
-        except (OSError, ValueError, subprocess.SubprocessError):
-            # Keep the connector available so the normal tool can report a launch failure.
-            launcher = Path(arguments.codex)
-    options = Options(str(launcher), arguments.codex_home, arguments.workspace, tuple(arguments.protect))
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -263,6 +255,23 @@ def main():
             response = respond(request, options)
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--codex", required=True)
+    parser.add_argument("--codex-home", required=True, type=Path)
+    parser.add_argument("--workspace", required=True, type=Path)
+    parser.add_argument("--protect", action="append", default=[], type=Path)
+    arguments = parser.parse_args()
+    launcher = Path(arguments.codex)
+    if not launcher.is_file():
+        try:
+            launcher = find_codex()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Keep the connector available so the normal tool can report a launch failure.
+            launcher = Path(arguments.codex)
+    serve(Options(str(launcher), arguments.codex_home, arguments.workspace, tuple(arguments.protect)))
 
 
 if __name__ == "__main__":

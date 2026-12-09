@@ -2,16 +2,24 @@
 
 这个 Windows 安装包一次安装 WorkBuddy Skill 和本机 MCP。微信消息经 WorkBuddy 转到本机 Codex，任务结果回到同一个微信聊天。
 
-## 在另一台电脑上测试
+## 在 WorkBuddy 中直接添加 MCP
 
-从 [GitHub Releases](https://github.com/a2292597634/workbuddy-codex-connector/releases/latest) 下载 `WorkBuddy-Codex-Connector-Windows-x64-v1.0.0.zip`，解压后运行 `Install.cmd`。Release 安装包包含 Python 运行时。本仓库保存连接器源码，GitHub 的 Source code 压缩包适合查看源码。
+适用环境为 Windows 11（x64，支持 Codex MXC 沙箱）、WorkBuddy 5.0 或更新版本，以及已经安装的官方 Codex Windows 桌面应用。打开 Codex，用自己的账号登录，并至少添加一个本地项目。
+
+1. 在 WorkBuddy 打开「专家·技能·连接器 → 连接器 → 自定义连接器」，添加 MCP。复制 [workbuddy-mcp.json](workbuddy-mcp.json) 的完整内容，粘贴到配置框并启用 `workbuddy-codex`。已有同名旧条目时，编辑原条目即可。
+2. WorkBuddy 首次启动连接器时会下载 GitHub Release 里固定版本的包。包内含 Python，启动时会在本机补齐缺少的 Skill，并向助理的 `CODEBUDDY.md` 写入或更新自己标记的路由说明。现有同名 Skill、其他规则和 MCP 条目均保留。
+3. 在 WorkBuddy 的「助理」设置中绑定自己的微信，发送 `/open` 开始。如果首次添加时助理会话已经打开，重新打开助理或重启 WorkBuddy 以载入新规则。首次下载需要这台电脑能访问 GitHub。
+
+自定义 WorkBuddy 数据目录、助理工作目录或 Codex 路径时，可在 `args` 数组末尾追加 `--workbuddy-home`、`--claw-dir`、`--codex` 或 `--codex-home`，并紧跟对应的绝对路径。
 
 ## 项目结构
 
 - `bridge/` 是本机 MCP 服务，通过 Codex App Server 查询项目、续接对话并执行任务。
 - `skills/` 是 WorkBuddy 的消息路由说明。`install.py` 和 `Install.cmd` 将两者注册到本机 WorkBuddy。
 
-## 安装
+## ZIP 安装包
+
+Windows 批处理安装方式仍可从 [v1.0.0 发布页](https://github.com/a2292597634/workbuddy-codex-connector/releases/tag/v1.0.0) 下载 `WorkBuddy-Codex-Connector-Windows-x64-v1.0.0.zip`。此方式适用于希望预先下载本地安装包的用户。
 
 1. 安装并至少打开一次 WorkBuddy 和官方 Codex Windows 桌面应用。使用你自己的账号登录。此包包含 Python 运行时，适用于支持 Codex MXC 沙箱的 Windows 11（x64）。
 2. 退出托盘里的 WorkBuddy，把整个 ZIP 解压到普通文件夹，双击 `Install.cmd`。安装器会检测本机路径、复制连接器和 Skill，并将 MCP 配置合并到现有配置中。安装时以当前 Windows 用户运行。

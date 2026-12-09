@@ -2,6 +2,7 @@ __pycache__/
 *.pyc
 runtime/
 *.zip
+*.tgz
 *.sqlite3
 *.sqlite3-*
 *.log
