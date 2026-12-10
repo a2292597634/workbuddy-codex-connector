@@ -2,6 +2,8 @@
   "mcpServers": {
     "workbuddy-codex": {
       "type": "stdio",
+      "defer_loading": false,
+      "tools": { "route_codex": { "defer_loading": false }, "run_codex": { "defer_loading": true } },
       "command": "runtime/python.exe",
       "args": ["-B", "bridge/bridge.py"],
       "timeout": 360000

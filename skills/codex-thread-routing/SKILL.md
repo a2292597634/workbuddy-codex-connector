@@ -1,11 +1,12 @@
 ---
 name: codex-thread-routing
-description: "在 WorkBuddy 微信助理中选择或续接本机 Codex 对话，在 Codex 已登记的本地项目目录内直接执行任务。"
+description: "WorkBuddy 微信助理的 Codex 命令使用手册，供查询用法、安装和诊断。日常状态与任务入口是本机工具 route_codex。"
 ---
 
 # Codex 会话路由
 
-- 收到每条微信消息时，先调用本机 MCP 工具 `mcp__workbuddy-codex__route_codex`，把用户本轮原文传入 `text`。包括普通文字、`/open`、`/status`、`Codex 状态`和「退出 Codex」。需要查找工具时，用上述完整名称搜索。每条消息只调用一次。
+- 收到微信消息时直接调用本机 MCP 工具 `mcp__workbuddy-codex__route_codex`，把用户本轮原文传入 `text`。普通文字、`/open`、`/status`、`Codex 状态`和「退出 Codex」都走该工具。仅当工具不可见时按完整名称查找一次。每条消息只提交一次。
+- 网页查询、文件处理等耗时任务，可在调用工具的同一轮先告知用户「正在转交 Codex」，随即调用。等待工具给出最终结果后回复。
 - 工具返回 `handled=true` 时，按原样回复 `reply` 并结束本轮。超时或执行失败也按这一流程处理，等待用户的下一条消息。
 - 工具返回 `handled=false` 时才按 WorkBuddy 的普通流程处理。若工具无法启动或调用，直接报告工具错误。
 - `/open` 列出 Codex 当前的项目目录，`/open 2` 选编号为 2 的目录，`/open T0` 在当前目录新建对话，`/open T0 标题` 可带标题，`/open T1` 续接选中目录的 T1 对话。`/status` 查看当前对话，「退出 Codex」解除选择。

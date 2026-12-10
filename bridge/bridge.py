@@ -1,6 +1,7 @@
 import argparse
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, ExitStack, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,9 +11,13 @@ import re
 import subprocess
 import sys
 import sqlite3
+import threading
+import time
+from typing import Callable
 
 from discovery import find_codex
-from thread_router import AppServer, RouteError, Router, path_identity, project_catalog
+from thread_router import (AppServer, ConnectionLost, ReplyTimeout, RouteError, Router, is_task_message,
+                           normalized_text, path_identity, project_catalog, saved_status)
 
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -49,6 +54,9 @@ class Options:
     workspace: Path
     protected_paths: tuple[Path, ...] = ()
     state_directory: Path | None = None
+    catalog_server: AppServer | None = None
+    progress: Callable[[str], None] | None = None
+    workspace_runner: Callable | None = None
 
 
 class CodexRunError(RuntimeError):
@@ -129,17 +137,66 @@ ROUTE_TOOL = {
 }
 
 
+def metadata_server(options):
+    env = {key: value for key, value in os.environ.items() if key.upper() in CHILD_ENVIRONMENT}
+    env["CODEX_HOME"] = str(options.codex_home)
+    return AppServer(options.codex, options.codex_home, options.workspace, env)
+
+
+def config_stamp(path):
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def connected_options(options):
+    with metadata_server(options) as catalog, ExitStack() as scoped:
+        native = None
+        last_key = None
+
+        def workspace_runner(path):
+            nonlocal native, last_key
+            key = (path_identity(path), config_stamp(options.codex_home / "auth.json"), config_stamp(options.codex_home / "config.toml"),
+                   config_stamp(path / ".codex" / "config.toml"))
+            if key != last_key or native is None or native.process is None or native.process.poll() is not None:
+                scoped.close()
+                native = scoped.enter_context(catalog.with_native_workspace(path))
+                last_key = key
+            return nullcontext(native)
+
+        yield replace(options, catalog_server=catalog, workspace_runner=workspace_runner)
+
+
 @contextmanager
 def open_router(options, base=None):
     base = base if base is not None else options.state_directory or Path(__file__).resolve().parent
     config = base / "wechat-projects.json"
     known = json.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
-    env = {key: value for key, value in os.environ.items() if key.upper() in CHILD_ENVIRONMENT}
-    env["CODEX_HOME"] = str(options.codex_home)
-    with AppServer(options.codex, options.codex_home, options.workspace, env) as codex:
-        projects, catalog, writable = catalog_workspaces(options, known, project_catalog(options.codex_home, codex))
+    shared = options.catalog_server
+    with (nullcontext(shared) if shared else metadata_server(options)) as codex:
+        if shared is not None:
+            stamp = (config_stamp(options.codex_home / "config.toml"), config_stamp(options.codex_home / "auth.json"))
+            if getattr(shared, "settings_stamp", stamp) != stamp:
+                shared.__exit__(None, None, None)
+            shared.settings_stamp = stamp
+        warm = shared is not None and shared.process is not None
+        if warm:
+            codex.events.clear()
+        try:
+            entries = project_catalog(options.codex_home, codex)
+        except (ConnectionLost, ReplyTimeout):
+            if not warm:
+                raise
+            # Only retry the read-only lookup after a dropped idle connection.
+            codex.__exit__(None, None, None)
+            entries = project_catalog(options.codex_home, codex)
+        projects, catalog, writable = catalog_workspaces(options, known, entries)
         yield Router(base / "wechat-sessions.sqlite3", projects, codex,
-                     lambda: catalog, native_workspaces=writable)
+                     lambda: catalog, native_workspaces=writable, progress=options.progress,
+                     workspace_runner=options.workspace_runner)
 
 
 def catalog_workspaces(options, known, entries):
@@ -168,6 +225,11 @@ def catalog_workspaces(options, known, entries):
 
 
 def route_message(options, text):
+    if normalized_text(text) == "/status":
+        folder = options.state_directory or Path(__file__).resolve().parent
+        answer = saved_status(folder / "wechat-sessions.sqlite3")
+        if answer is not None:
+            return Router.result(answer)
     with open_router(options) as router:
         return router.handle(text)
 
@@ -188,9 +250,10 @@ def dispatch_route(envelope, arguments, options):
     content = arguments["text"]
     if not isinstance(content, str) or not content.strip() or len(content) > MAX_PROMPT:
         return {**envelope, "result": text_result("请求文本为空或超出长度限制。", True)}
+    start = time.monotonic()
     try:
         routed = route_message(options, content)
-    except sqlite3.OperationalError as error:
+    except sqlite3.Error as error:
         message = "Codex 路由正在处理上一条消息，请稍后再试。" if "locked" in str(error).lower() else "无法读取本地会话选择，请检查桥接目录。"
         routed = Router.result(message)
     except RouteError as error:
@@ -201,7 +264,7 @@ def dispatch_route(envelope, arguments, options):
         routed["reply"] = routed["reply"][:MAX_REPLY] + "\n\n（结果过长，请分段追问。）"
     log_route = routed["handled"] and bool(routed["reply"])
     if log_route:
-        record_event(options, "route-handled")
+        record_event(options, f"route-handled elapsed_ms={round((time.monotonic() - start) * 1000)}")
     result = text_result(json.dumps(routed, ensure_ascii=False))
     result["structuredContent"] = routed
     return {**envelope, "result": result}
@@ -251,6 +314,8 @@ def respond(request, options):
         except (OSError, ValueError, sqlite3.Error):
             return {**envelope, "result": text_result("当前无法读取 Codex 对话选择，请稍后查询 Codex 状态。", True)}
         record_event(options, "started")
+        if options.progress:
+            options.progress("正在提交单次 Codex 任务")
         try:
             result = text_result(run_codex(options, prompt))
             record_event(options, "success")
@@ -262,18 +327,101 @@ def respond(request, options):
     return {**envelope, "result": result}
 
 
+def requested_text(request):
+    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
+        return None
+    if request.get("method") != "tools/call" or "id" not in request:
+        return None
+    params = request.get("params")
+    if not isinstance(params, dict):
+        return None
+    name = params.get("name")
+    if not isinstance(name, str):
+        return None
+    key = {"route_codex": "text", "run_codex": "prompt"}.get(name)
+    args = params.get("arguments")
+    if key and isinstance(args, dict) and set(args) == {key} and isinstance(args[key], str):
+        text = args[key]
+        if text.strip() and len(text) <= MAX_PROMPT:
+            return normalized_text(text)
+    return None
+
+
+def process_request(request, options, emit, ready=None, executing=None):
+    text = requested_text(request)
+    meta = request["params"].get("_meta") if text is not None else None
+    token = meta.get("progressToken") if isinstance(meta, dict) else None
+    subscribed = type(token) in (str, int, float)
+    stages = set()
+
+    def notify(message):
+        if subscribed and message not in stages:
+            stages.add(message)
+            emit({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                "progressToken": token, "progress": len(stages), "message": message}})
+
+    def progress(message):
+        if executing is not None:
+            executing.set()
+        if ready is not None:
+            ready.set()
+        notify(message)
+
+    try:
+        if text and is_task_message(text):
+            notify("桥接已收到消息")
+        response = respond(request, replace(options, progress=progress))
+        if executing is not None:
+            executing.clear()
+        if response is not None:
+            emit(response)
+    finally:
+        if executing is not None:
+            executing.clear()
+        if ready is not None:
+            ready.set()
+
+
 def serve(options):
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
-        try:
-            request = json.loads(line)
-        except ValueError:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-        else:
-            response = respond(request, options)
-        if response is not None:
-            print(json.dumps(response, ensure_ascii=False), flush=True)
+    write_lock = threading.Lock()
+
+    def emit(message):
+        with write_lock:
+            print(json.dumps(message, ensure_ascii=False), flush=True)
+
+    # A task keeps its original RPC open for the final reply. The reader can still service
+    # other requests once the selected thread has been saved.
+    with connected_options(options) as shared, ThreadPoolExecutor(max_workers=1) as worker:
+        task = None
+        ready = threading.Event()
+        executing = threading.Event()
+        for line in sys.stdin:
+            try:
+                request = json.loads(line)
+            except ValueError:
+                emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            text = requested_text(request)
+            ordinary = text is not None and is_task_message(text)
+            if task is not None:
+                ready.wait()
+                if task.done() or not executing.is_set():
+                    task.result()
+                    task = None
+            if task is not None and ordinary:
+                message = Router.result("本机正在处理上一条任务，本条尚未提交。请等结果后继续。")
+                result = text_result(json.dumps(message, ensure_ascii=False))
+                result["structuredContent"] = message
+                emit({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            elif ordinary:
+                ready = threading.Event()
+                task = worker.submit(process_request, request, shared, emit, ready, executing)
+            else:
+                process_request(request, options if task is not None else shared, emit)
+        if task is not None:
+            task.result()
 
 
 def main():

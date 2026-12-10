@@ -1,5 +1,5 @@
 """Select and continue local Codex conversations from the private WorkBuddy assistant."""
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, ExitStack, suppress
 from pathlib import Path
 import json
 import os
@@ -24,12 +24,84 @@ class ReplyTimeout(RouteError):
     pass
 
 
+class ConnectionLost(RouteError):
+    pass
+
+
+def normalized_text(text):
+    text = re.sub(r"^交给\s*Codex[\s，,。:：]*", "", text.strip(), count=1, flags=re.IGNORECASE)
+    if re.fullmatch(r"(?:/codex\s+status|codex\s*状态)", text, flags=re.IGNORECASE):
+        return "/status"
+    return text
+
+
+def is_task_message(text):
+    return bool(text) and not text.startswith("/") and text.lower() not in {"退出 codex", "退出codex"}
+
+
+def turn_lock_path(database):
+    return database.with_suffix(".turn-lock.sqlite3")
+
+
+def try_turn_lock(connection):
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        return True
+    except sqlite3.OperationalError as error:
+        if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return False
+        raise
+
+
+def status_reply(database, db, state, *, saved=False):
+    host = f"执行电脑：{socket.gethostname()}"
+    if not state.get("project"):
+        heading = f"正在查看：{state['browse_label']}\n" if state.get("browse_label") else ""
+        return f"{heading}尚未选中 Codex 对话。发送 /open 选择项目。\n{host}"
+    info = state.get("project_info")
+    if not info or not Path(info["root"]).is_dir():
+        return f"原项目目录不再可用，已保留对话选择。\n{host}"
+    number, status = "T0", "已选中新对话，第一条任务会创建并绑定"
+    if state.get("id"):
+        row = db.execute("SELECT number FROM aliases WHERE thread_id=?", (state["id"],)).fetchone()
+        if not row:
+            return None
+        number, status = f"T{row[0]}", "已选中"
+        active = db.execute("SELECT 1 FROM active_turn WHERE singleton=1 AND thread_id=?", (state["id"],)).fetchone()
+        lock = turn_lock_path(database)
+        if active:
+            status = "上轮连接已结束，执行结果待核对"
+            if lock.exists():
+                with closing(sqlite3.connect(lock, timeout=0)) as test:
+                    if not try_turn_lock(test):
+                        status = "执行中，完成后返回结果"
+    mode = "读写（目录内直接执行）" if info["writable"] else "只读"
+    browsing = f"\n正在查看：{state['browse_label']}" if state.get("browse_label") else ""
+    source = "（执行前复核）" if saved else ""
+    return f"〔{info['label']} · {state['title']}〕\n编号：{number}\n权限：{mode}{source}\n状态：{status}\n{host}{browsing}"
+
+
+def saved_status(database):
+    if not database.is_file():
+        return status_reply(database, None, {})
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='selected'").fetchone():
+            return None
+        row = db.execute("SELECT data FROM selected WHERE singleton=1").fetchone()
+        state = json.loads(row[0]) if row else {}
+        # Older databases acquire their display metadata through one live lookup.
+        if state.get("project") and not state.get("project_info"):
+            return None
+        return status_reply(database, db, state, saved=True)
+
+
 class AppServer:
     def __init__(self, exe, home, workspace, env, file_root=None):
         self.exe, self.home, self.workspace, self.env = exe, home, workspace, env
         self.file_root = file_root
         self.process = None
         self.next_id = 0
+        self.progress = None
 
     def with_native_workspace(self, path):
         root = path.resolve()
@@ -66,7 +138,7 @@ class AppServer:
             raise RouteError("无法启动本机 Codex，请检查电脑上的 Codex。") from error
         self.messages = queue.Queue()
         self.events = []
-        threading.Thread(target=self.read_output, daemon=True).start()
+        threading.Thread(target=self.read_output, args=(self.process.stdout, self.messages), daemon=True).start()
         try:
             self.request("initialize", {
                 "clientInfo": {"name": "workbuddy-codex", "version": "2.1.0"},
@@ -81,33 +153,38 @@ class AppServer:
     def __exit__(self, *_):
         if self.process is None:
             return
+        process, self.process = self.process, None
         try:
-            self.process.stdin.close()
-            self.process.wait(timeout=3)
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            process.kill()
+            process.wait()
         finally:
-            self.process.stdout.close()
+            process.stdout.close()
 
-    def read_output(self):
+    @staticmethod
+    def read_output(stream, messages):
         try:
-            for line in self.process.stdout:
+            for line in stream:
                 try:
                     message = json.loads(line)
                 except ValueError:
                     continue
                 if isinstance(message, dict):
-                    self.messages.put(message)
+                    messages.put(message)
         finally:
-            self.messages.put(None)
+            messages.put(None)
 
     def write(self, message):
         try:
             self.process.stdin.write(json.dumps(message, ensure_ascii=False) + "\n")
             self.process.stdin.flush()
         except OSError as error:
-            raise RouteError("Codex 连接已关闭，请从 /status 核对后再试。") from error
+            raise ConnectionLost("Codex 连接已关闭，请从 /status 核对后再试。") from error
 
     def receive(self, deadline):
         while True:
@@ -116,7 +193,7 @@ class AppServer:
             except queue.Empty as error:
                 raise ReplyTimeout("等待 Codex 接口响应超时。") from error
             if message is None:
-                raise RouteError("Codex 已退出，请检查本机 Codex 登录或运行状态。")
+                raise ConnectionLost("Codex 已退出，请检查本机 Codex 登录或运行状态。")
             if "id" in message and "method" in message:
                 self.write({"id": message["id"], "error": {"code": -32601, "message": "This bridge does not grant tool approvals"}})
                 continue
@@ -176,10 +253,16 @@ class AppServer:
         })["thread"]["id"]
 
     @staticmethod
-    def final_message(events, turn_id):
+    def final_message(events, turn_id, progress=None):
         messages = []
+        stages = {"webSearch": "Codex 正在查询公开网页", "commandExecution": "Codex 正在执行项目命令",
+                  "fileChange": "Codex 正在处理项目文件"}
         for event in events:
             method, params = event.get("method"), event.get("params", {})
+            if progress and method == "item/started" and params.get("turnId") == turn_id:
+                stage = stages.get(params.get("item", {}).get("type"))
+                if stage:
+                    progress(stage)
             if method == "item/completed" and params.get("turnId") == turn_id:
                 item = params.get("item", {})
                 if item.get("type") == "agentMessage":
@@ -202,11 +285,20 @@ class AppServer:
             sandbox = {"type": "workspaceWrite", "writableRoots": [str(self.file_root)],
                        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
         self.events.clear()
+        inputs = [{"type": "text", "text": message}]
+        if self.file_root is not None and re.search(r"https?://", message, flags=re.IGNORECASE):
+            inputs.append({"type": "text", "text": (
+                "【WorkBuddy 本轮环境说明】任务需要公开网页资料时，可直接使用托管网页搜索。"
+                "命令沙箱关闭了外网。对已经明确拒绝访问的同一地址，避免反复尝试代理或终端网络命令。"
+                "仅将公开资料用于网页检索。若指定来源不可用，请说明实际读到的内容。"
+            )})
         turn_id = self.request("turn/start", {
-            "threadId": thread_id, "input": [{"type": "text", "text": message}],
+            "threadId": thread_id, "input": inputs,
             "cwd": str(path), "approvalPolicy": "never",
             "sandboxPolicy": sandbox,
         })["turn"]["id"]
+        if self.progress:
+            self.progress("Codex 已接收任务，正在执行")
         deadline = time.monotonic() + TURN_TIMEOUT_SECONDS
 
         def events():
@@ -215,7 +307,7 @@ class AppServer:
                 yield self.receive(deadline)
 
         try:
-            reply = self.final_message(events(), turn_id)
+            reply = self.final_message(events(), turn_id, self.progress)
         except ReplyTimeout as error:
             try:
                 self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
@@ -274,12 +366,17 @@ def project_catalog(codex_home, codex):
 
 
 class Router:
-    def __init__(self, database, projects, codex, catalog, native_workspaces=()):
+    def __init__(self, database, projects, codex, catalog, native_workspaces=(), progress=None, workspace_runner=None):
         self.database = database
         self.projects = projects
         self.codex = codex
         self.catalog = catalog
         self.native_workspaces = frozenset(map(path_identity, native_workspaces))
+        self.progress = progress
+        self.workspace_runner = workspace_runner
+        self.keys_by_root = {}
+        for key, (path, _) in projects.items():
+            self.keys_by_root.setdefault(path_identity(path), key)
 
     @staticmethod
     def result(reply="", handled=True):
@@ -288,12 +385,20 @@ class Router:
     def project_for(self, path):
         if not path or not Path(path).is_absolute():
             return None
-        normalized = path_identity(path)
-        return next((key for key, (root, _) in self.projects.items()
-                     if path_identity(root) == normalized), None)
+        return self.keys_by_root.get(path_identity(path))
 
     def uses_native_workspace(self, path):
         return path_identity(path) in self.native_workspaces
+
+    def remember_project(self, state):
+        if not state.get("project"):
+            return
+        entry = self.projects.get(state["project"])
+        if entry is None:
+            state["project_info"] = None
+            return
+        root, label = entry
+        state["project_info"] = {"root": str(root), "label": label, "writable": self.uses_native_workspace(root)}
 
     @contextmanager
     def state_store(self):
@@ -301,17 +406,20 @@ class Router:
             db.execute("CREATE TABLE IF NOT EXISTS selected (singleton INTEGER PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS aliases (number INTEGER PRIMARY KEY, thread_id TEXT UNIQUE NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS project_aliases (number INTEGER PRIMARY KEY, catalog_id TEXT UNIQUE NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS active_turn (singleton INTEGER PRIMARY KEY, thread_id TEXT NOT NULL)")
             db.execute("BEGIN IMMEDIATE")
             saved = db.execute("SELECT data FROM selected WHERE singleton=1").fetchone()
             state = json.loads(saved[0]) if saved else {}
             yield db, state
-            db.execute("INSERT OR REPLACE INTO selected VALUES(1, ?)", (json.dumps(state, ensure_ascii=False),))
+            self.remember_project(state)
+            encoded = json.dumps(state, ensure_ascii=False)
+            if not saved or saved[0] != encoded:
+                db.execute("INSERT OR REPLACE INTO selected VALUES(1, ?)", (encoded,))
 
     def handle(self, text):
-        text = text.strip()
-        text = re.sub(r"^交给\s*Codex[\s，,。:：]*", "", text, count=1, flags=re.IGNORECASE)
-        if re.fullmatch(r"(?:/codex\s+status|codex\s*状态)", text, flags=re.IGNORECASE):
-            text = "/status"
+        text = normalized_text(text)
+        if is_task_message(text):
+            return self.send_selected(text)
         with self.state_store() as (db, state):
             return self.route(db, state, text)
 
@@ -333,18 +441,10 @@ class Router:
                                "选中可直接读写的项目对话后，发任务即可执行。/status 查看当前对话和权限。\n"
                                "退出 Codex 即可返回 WorkBuddy。")
         if cmd == "/status" and not arg:
-            host = f"执行电脑：{socket.gethostname()}"
-            if not state.get("project"):
-                heading = f"正在查看：{state['browse_label']}\n" if state.get("browse_label") else ""
-                return self.result(f"{heading}尚未选中 Codex 对话。发送 /open 选择项目。\n{host}")
-            path = self.projects.get(state.get("project"), (None, None))[0]
-            if path is None:
-                return self.result(f"原项目目录不再可用，已保留对话选择。\n{host}")
-            number = f"T{self.alias(db, state['id'])}" if state.get("id") else "T0"
-            status = "已选中" if state.get("id") else "已选中新对话，第一条任务会创建并绑定"
-            mode = "读写（目录内直接执行）" if self.uses_native_workspace(path) else "只读"
-            browsing = f"\n正在查看：{state['browse_label']}" if state.get("browse_label") else ""
-            return self.result(f"{self.tag(state)}\n编号：{number}\n权限：{mode}\n状态：{status}\n{host}{browsing}")
+            self.remember_project(state)
+            if state.get("id"):
+                self.alias(db, state["id"])
+            return self.result(status_reply(self.database, db, state))
         if cmd == "/open":
             if not arg:
                 return self.list_projects(db)
@@ -368,15 +468,7 @@ class Router:
             if key not in self.projects:
                 return self.result("项目未登记。可用项目：" + "、".join(self.projects))
             return self.prepare_thread(state, key, title)
-        if text.startswith("/") or not state:
-            return self.result(handled=False)
-        if not state.get("project") and state.get("browse_label"):
-            if state.get("browse_key"):
-                return self.result("先选择对话。发送 /open T0 新建，或 /open 加已有对话编号续接。")
-            return self.result(handled=False)
-        if state.get("project") not in self.projects:
-            return self.result("原项目目录不再可用，已保留对话选择。目录恢复后可继续，也可发 /open 切换项目。")
-        return self.send_selected(db, state, text)
+        return self.result(handled=False)
 
     def prepare_thread(self, state, key, title):
         state.clear()
@@ -457,22 +549,50 @@ class Router:
         state.update(project=key, id=thread["id"], title=thread.get("name") or "未命名对话")
         return self.result(self.tag(state) + "\n已选中，发文字即可续接。")
 
-    def send_selected(self, db, state, text):
-        path = self.projects[state["project"]][0]
-        fresh = not state.get("id")
-        if not fresh:
-            thread = self.codex.read_thread(state["id"])
-            if self.project_for(thread.get("cwd")) != state["project"]:
-                return self.result("这条对话的工作目录与当前项目不一致。请用 /open 重新选择。")
-            if (thread.get("status") or {}).get("type") == "active":
-                return self.result("这条 Codex 对话正在执行，请等它完成。")
-        context = self.codex.with_native_workspace(path) if self.uses_native_workspace(path) else nullcontext(self.codex)
-        with context as runner:
-            thread_id = runner.start_thread(path) if fresh else state["id"]
-            state["id"] = thread_id
-            state.pop("draft_id", None)
+    def send_selected(self, text):
+        with ExitStack() as turn:
+            with self.state_store() as (db, state):
+                key = state.get("project")
+                if not key:
+                    if state.get("browse_key"):
+                        return self.result("先选择对话。发送 /open T0 新建，或 /open 加已有对话编号续接。")
+                    return self.result(handled=False)
+                if key not in self.projects:
+                    return self.result("原项目目录不再可用，已保留对话选择。目录恢复后可继续，也可发 /open 切换项目。")
+                lease = turn.enter_context(closing(sqlite3.connect(turn_lock_path(self.database), timeout=0)))
+                if not try_turn_lock(lease):
+                    return self.result("本机已有 Codex 任务执行中。请等结果后继续，本条任务尚未提交。")
+                path = self.projects[key][0]
+                fresh = not state.get("id")
+                if not fresh:
+                    thread = self.codex.read_thread(state["id"])
+                    if self.project_for(thread.get("cwd")) != key:
+                        return self.result("这条对话的工作目录与当前项目不一致。请用 /open 重新选择。")
+                    if (thread.get("status") or {}).get("type") == "active":
+                        return self.result("这条 Codex 对话正在执行，请等它完成。")
+                runner = self.codex
+                if self.uses_native_workspace(path):
+                    acquire = self.workspace_runner or self.codex.with_native_workspace
+                    runner = turn.enter_context(acquire(path))
+                thread_id = runner.start_thread(path) if fresh else state["id"]
+                state["id"] = thread_id
+                state.pop("draft_id", None)
+                self.alias(db, thread_id)
+                db.execute("INSERT OR REPLACE INTO active_turn VALUES(1, ?)", (thread_id,))
+                tag = self.tag(state)
+                title = state["title"] if fresh else None
+            # The binding is durable before starting model work. Menus can now use the state DB.
+            if self.progress:
+                self.progress("正在向选中的 Codex 对话提交任务")
+            runner.progress = self.progress
             try:
-                result = runner.send(thread_id, path, text, state["title"] if fresh else None, fresh=fresh)
+                result = runner.send(thread_id, path, text, title, fresh=fresh)
             except RouteError as error:
+                if self.workspace_runner and isinstance(runner, AppServer):
+                    runner.__exit__(None, None, None)
                 result = str(error)
-        return self.result(self.tag(state) + "\n" + result)
+            else:
+                # A lost connection leaves a marker, never an instruction to replay the turn.
+                with suppress(sqlite3.OperationalError), closing(sqlite3.connect(self.database, timeout=0)) as db, db:
+                    db.execute("DELETE FROM active_turn WHERE singleton=1 AND thread_id=?", (thread_id,))
+        return self.result(tag + "\n" + result)

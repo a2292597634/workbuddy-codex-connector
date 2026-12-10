@@ -5,9 +5,18 @@ import unittest
 from unittest.mock import patch
 
 from direct import prepare, skill_hash
+from install import OLD_CLAW_PARAGRAPH, assistant_rule
 
 
 class DirectConnectorTests(unittest.TestCase):
+    def test_replaces_only_the_old_instruction_to_reload_the_skill(self):
+        original = ("我的助理说明\n\n" + OLD_CLAW_PARAGRAPH + "\n\n自定义的 Skill 规则\n").encode()
+        body = assistant_rule(original).decode()
+        self.assertNotIn(OLD_CLAW_PARAGRAPH, body)
+        self.assertIn("我的助理说明", body)
+        self.assertIn("自定义的 Skill 规则", body)
+        self.assertIn("第一个工具调用直接使用", body)
+        self.assertEqual(assistant_rule(body.encode()).decode(), body)
     def test_first_start_prepares_claw_without_rewriting_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

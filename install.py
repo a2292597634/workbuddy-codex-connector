@@ -19,9 +19,15 @@ ID = "workbuddy-codex"
 SKILL = "codex-thread-routing"
 START = "<!-- workbuddy-codex-connector:start -->"
 END = "<!-- workbuddy-codex-connector:end -->"
+OLD_CLAW_PARAGRAPH = (
+    "收到微信消息时，使用 `codex-thread-routing` 技能，把本轮原文交给本地 `route_codex`，"
+    "再按工具处理结果回复当前聊天。项目目录跟随本机 Codex 的项目列表。选中可直接读写的项目对话后，用户发任务即可开始。"
+)
 RULE = (
-    "每条微信消息先用本机 MCP 工具 mcp__workbuddy-codex__route_codex 检查，传入本轮原文 text。"
-    "普通消息、/open、/status、Codex 状态和退出 Codex 均执行此步骤。若需要工具发现，按上述全名搜索。"
+    "收到微信的普通任务、/open、/status、Codex 状态或退出 Codex 时，第一个工具调用直接使用 "
+    "mcp__workbuddy-codex__route_codex，传入本轮原文 text。本段已包含这些操作的完整规则。"
+    "如果工具未在当前列表中显示，只按上述全名执行一次 ToolSearch，随后调用它。Skill 手册用于用户询问使用方法时查阅。"
+    "网页或文件任务可在调用工具的同一轮先简短告知正在转交，随即调用并等待最终结果。"
     "/status 只能查询 Codex 桥接，避免使用 WorkBuddy 的 TaskList。"
     "工具返回 handled=true 时原样回复 reply；只有返回 handled=false 才按 WorkBuddy 的普通流程处理。"
     "超时和执行失败同样按 reply 回复并结束本轮。"
@@ -47,6 +53,8 @@ def safe_write(path, data):
 def assistant_rule(existing):
     block = f"{START}\n{RULE}\n{END}"
     text = existing.decode("utf-8-sig")
+    # Remove only the exact obsolete instruction shipped by the early local installation.
+    text = "".join(line for line in text.splitlines(keepends=True) if line.rstrip("\r\n") != OLD_CLAW_PARAGRAPH)
     if START in text or END in text:
         if text.count(START) != 1 or text.count(END) != 1 or text.index(START) >= text.index(END):
             raise ValueError("助理规则中的连接器区块不完整，请核对 CODEBUDDY.md。")
