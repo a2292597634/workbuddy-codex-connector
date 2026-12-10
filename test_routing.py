@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from direct import Options
 from bridge import respond
-from thread_router import Router
+from thread_router import AppServer, ReplyTimeout, RouteError, Router
 
 
 class TestCodex:
@@ -96,3 +96,28 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("Codex result", respond(request, options)["result"]["content"][0]["text"])
         self.router().handle("继续")
         self.assertEqual(self.codex.calls, [("created", "第一条任务"), ("created", "继续")])
+
+    def test_turn_has_time_to_finish_after_the_old_cutoff(self):
+        app = AppServer("unused", self.root, self.one, {}, file_root=self.one)
+        app.events = []
+        events = iter([
+            {"method": "item/completed", "params": {"turnId": "turn", "item": {"type": "agentMessage", "text": "完成"}}},
+            {"method": "turn/completed", "params": {"turn": {"id": "turn", "status": "completed"}}},
+        ])
+
+        def receive(deadline):
+            self.assertGreater(deadline, 100 + 90)
+            return next(events)
+
+        with patch.object(app, "request", return_value={"turn": {"id": "turn"}}), \
+             patch.object(app, "receive", side_effect=receive), patch("thread_router.time.monotonic", return_value=100):
+            self.assertEqual(app.send("thread", self.one, "长任务", fresh=True), "完成")
+
+    def test_timed_out_turn_gets_an_interrupt(self):
+        app = AppServer("unused", self.root, self.one, {}, file_root=self.one)
+        app.events = []
+        with patch.object(app, "request", side_effect=[{"turn": {"id": "turn"}}, {}]) as rpc, \
+             patch.object(app, "receive", side_effect=ReplyTimeout):
+            with self.assertRaisesRegex(RouteError, "已请求停止"):
+                app.send("thread", self.one, "任务", fresh=True)
+            rpc.assert_called_with("turn/interrupt", {"threadId": "thread", "turnId": "turn"})

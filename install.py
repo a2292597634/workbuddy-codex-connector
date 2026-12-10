@@ -24,6 +24,7 @@ RULE = (
     "普通消息、/open、/status、Codex 状态和退出 Codex 均执行此步骤。若需要工具发现，按上述全名搜索。"
     "/status 只能查询 Codex 桥接，避免使用 WorkBuddy 的 TaskList。"
     "工具返回 handled=true 时原样回复 reply；只有返回 handled=false 才按 WorkBuddy 的普通流程处理。"
+    "超时和执行失败同样按 reply 回复并结束本轮。"
     "工具出错时告知连接问题。以工具实际结果确认对话状态。"
 )
 

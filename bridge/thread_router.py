@@ -13,7 +13,14 @@ import time
 import tomllib
 
 
+TURN_TIMEOUT_SECONDS = 300
+
+
 class RouteError(RuntimeError):
+    pass
+
+
+class ReplyTimeout(RouteError):
     pass
 
 
@@ -33,8 +40,9 @@ class AppServer:
 
     def connect(self):
         shell_flag = "true" if self.file_root is not None else "false"
+        search_mode = "live" if self.file_root is not None else "disabled"
         command = [self.exe, "-c", f"features.shell_tool={shell_flag}", "-c", "features.apps=false",
-                   "-c", "features.hooks=false", "-c", 'web_search="disabled"']
+                   "-c", "features.hooks=false", "-c", f'web_search="{search_mode}"']
         if self.file_root is not None:
             command += ["-c", 'windows.sandbox="mxc"', "-c", 'sandbox_mode="workspace-write"']
         config = self.home / "config.toml"
@@ -106,7 +114,7 @@ class AppServer:
             try:
                 message = self.messages.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty as error:
-                raise RouteError("等待 Codex 超时。请核对当前对话再继续。") from error
+                raise ReplyTimeout("等待 Codex 接口响应超时。") from error
             if message is None:
                 raise RouteError("Codex 已退出，请检查本机 Codex 登录或运行状态。")
             if "id" in message and "method" in message:
@@ -199,14 +207,21 @@ class AppServer:
             "cwd": str(path), "approvalPolicy": "never",
             "sandboxPolicy": sandbox,
         })["turn"]["id"]
-        deadline = time.monotonic() + 75
+        deadline = time.monotonic() + TURN_TIMEOUT_SECONDS
 
         def events():
             yield from self.events
             while True:
                 yield self.receive(deadline)
 
-        reply = self.final_message(events(), turn_id)
+        try:
+            reply = self.final_message(events(), turn_id)
+        except ReplyTimeout as error:
+            try:
+                self.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+            except RouteError:
+                raise RouteError("Codex 本轮超过 5 分钟，暂时无法确认是否已停止。原对话仍然保留。") from error
+            raise RouteError("Codex 本轮超过 5 分钟，已请求停止。原对话仍然保留，请先核对结果再继续。") from error
         if title:
             try:
                 self.request("thread/name/set", {"threadId": thread_id, "name": title})

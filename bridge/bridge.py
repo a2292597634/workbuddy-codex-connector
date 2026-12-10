@@ -117,6 +117,7 @@ ROUTE_TOOL = {
         "退出 Codex 或助理的普通文字时，把用户原文交给本工具且只调用一次。"
         "项目跟随本机 Codex 项目清单，选中可用项目的对话后可在项目目录内直接执行。"
         "handled=true 时把 reply 原样回给用户；handled=false 时继续 WorkBuddy 自己的处理。"
+        "超时仍是 handled=true，应结束本轮并等待用户下一条消息。"
         "用户明确说交给 Codex 且没有已选对话时，仍可使用原有 run_codex。"
     ),
     "inputSchema": {

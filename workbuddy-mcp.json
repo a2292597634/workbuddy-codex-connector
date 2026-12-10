@@ -5,12 +5,12 @@
       "command": "npx",
       "args": [
         "--yes",
-        "--package=https://github.com/a2292597634/workbuddy-codex-connector/releases/download/v1.1.1/workbuddy-codex-mcp-1.1.1.tgz",
+        "--package=https://github.com/a2292597634/workbuddy-codex-connector/releases/download/v1.1.2/workbuddy-codex-mcp-1.1.2.tgz",
         "--",
         "workbuddy-codex-mcp"
       ],
       "runtime": { "type": "node", "version": ">=20.0.0" },
-      "timeout": 150000
+      "timeout": 360000
     }
   }
 }

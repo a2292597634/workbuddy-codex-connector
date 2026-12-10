@@ -5,7 +5,7 @@
   "description": "从 WorkBuddy 微信助理选择本机 Codex 项目、续接对话并执行任务。",
   "source": "workbuddy-codex",
   "type": "mcp",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "minWorkbuddyVersion": "5.0.0",
   "description_zh": "从 WorkBuddy 微信助理选择本机 Codex 项目、续接对话并执行任务。",
   "description_en": "Select local Codex projects from the WorkBuddy WeChat assistant, resume threads, and run tasks.",
